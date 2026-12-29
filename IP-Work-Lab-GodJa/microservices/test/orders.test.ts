@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import * as schema from "../src/db/schema";
+import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+import { orderItems, orders, products } from "../src/db/schema";
 import {
   assertValidQuantity,
   canCancelOrder,
@@ -11,126 +11,224 @@ import {
   createOrder,
   getOrderForActor,
   type OrderDb,
+  type OrderStatus,
 } from "../src/orders";
 
 function createTestDb() {
   const sqlite = new Database(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON;");
+  const db = drizzle(sqlite, {
+    schema: { products, orders, orderItems },
+  });
+  migrate(db, { migrationsFolder: "./drizzle" });
+  return { db, sqlite };
+}
 
-  const drizzleDir = join(import.meta.dir, "../drizzle");
-  const migrationFiles = readdirSync(drizzleDir)
-    .filter((file) => file.endsWith(".sql"))
-    .sort();
-
-  for (const file of migrationFiles) {
-    const sql = readFileSync(join(drizzleDir, file), "utf8");
-    for (const stmt of sql.split("--> statement-breakpoint")) {
-      const trimmed = stmt.trim();
-      if (trimmed) sqlite.exec(trimmed);
-    }
-  }
-
-  const db = drizzle(sqlite, { schema });
-  return { sqlite, db: db as unknown as OrderDb };
+function seedProduct(
+  sqlite: Database,
+  overrides?: Partial<{
+    id: string;
+    sku: string;
+    name: string;
+    priceCents: number;
+    createdAt: number;
+  }>,
+) {
+  const product = {
+    id: overrides?.id ?? "prod-1",
+    sku: overrides?.sku ?? "SKU-1",
+    name: overrides?.name ?? "Coffee Mug",
+    priceCents: overrides?.priceCents ?? 1500,
+    createdAt: overrides?.createdAt ?? Date.now(),
+  };
+  sqlite
+    .query(
+      `INSERT INTO products (id, sku, name, price_cents, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5)`,
+    )
+    .run(
+      product.id,
+      product.sku,
+      product.name,
+      product.priceCents,
+      product.createdAt,
+    );
+  return product;
 }
 
 describe("Week 8 order rules (pure checks)", () => {
-  test("assertValidQuantity accepts integers 1..5", () => {
-    for (const q of [1, 2, 3, 4, 5]) {
-      expect(() => assertValidQuantity(q)).not.toThrow();
+  test("1. assertValidQuantity accepts lower bound 1", () => {
+    expect(() => assertValidQuantity(1)).not.toThrow();
+  });
+
+  test("2. assertValidQuantity accepts upper bound 5", () => {
+    expect(() => assertValidQuantity(5)).not.toThrow();
+  });
+
+  test("3. assertValidQuantity rejects out-of-range and non-integer values", () => {
+    for (const invalid of [0, 6, -1, 1.5, Number.NaN]) {
+      expect(() => assertValidQuantity(invalid)).toThrow();
     }
   });
 
-  test("assertValidQuantity rejects out-of-range and non-integer values", () => {
-    for (const q of [0, 6, -1, 1.5, Number.NaN]) {
-      expect(() => assertValidQuantity(q)).toThrow("INVALID_QUANTITY");
-    }
-  });
-
-  test("canCancelOrder allows only pending", () => {
+  test("4. canCancelOrder allows pending", () => {
     expect(canCancelOrder("pending")).toBe(true);
-    expect(canCancelOrder("confirmed")).toBe(false);
-    expect(canCancelOrder("cancelled")).toBe(false);
+  });
+
+  test("5. canCancelOrder rejects non-pending statuses", () => {
+    for (const status of ["cancelled", "confirmed"] as OrderStatus[]) {
+      expect(canCancelOrder(status)).toBe(false);
+    }
   });
 });
 
 describe("Week 8 order transactions (DB integration)", () => {
-  test("creates pending order with price snapshot and totalCents", () => {
-    const { sqlite, db } = createTestDb();
-    const now = new Date("2026-12-29T00:00:00Z");
+  test("6. creates pending order with price snapshot and totalCents", async () => {
+    const { db, sqlite } = createTestDb();
+    try {
+      const product = seedProduct(sqlite, {
+        id: "prod-mug",
+        sku: "MUG-01",
+        name: "Ceramic Mug",
+        priceCents: 2500,
+      });
 
-    sqlite
-      .query(
-        "INSERT INTO products (id, sku, name, price_cents, created_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run("pen-01", "SKU-PEN-01", "ปากกา", 12900, Math.floor(now.getTime() / 1000));
+      const created = createOrder(
+        db as unknown as OrderDb,
+        { actorUserId: "user-a", productId: product.id, quantity: 2 },
+        { orderId: "ord-1", orderItemId: "item-1", now: new Date(1700000000000) },
+      );
 
-    const created = createOrder(
-      db,
-      { actorUserId: "user-a", productId: "pen-01", quantity: 2 },
-      { orderId: "ord-1", orderItemId: "item-1", now },
-    );
+      expect(created.status).toBe("pending");
+      expect(created.totalCents).toBe(5000);
 
-    expect(created.status).toBe("pending");
-    expect(created.totalCents).toBe(25800);
+      const items = await db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, created.id));
+      expect(items.length).toBe(1);
+      expect(items[0]?.productNameSnapshot).toBe("Ceramic Mug");
+      expect(items[0]?.unitPriceCentsSnapshot).toBe(2500);
+      expect(items[0]?.quantity).toBe(2);
+    } finally {
+      sqlite.close();
+    }
   });
 
-  test("keeps price snapshot after catalog price changes", () => {
-    const { sqlite, db } = createTestDb();
-    const now = new Date("2026-12-29T00:00:00Z");
+  test("7. keeps price snapshot after catalog price changes", async () => {
+    const { db, sqlite } = createTestDb();
+    try {
+      const product = seedProduct(sqlite, {
+        id: "prod-cap",
+        sku: "CAP-01",
+        name: "Rider Cap",
+        priceCents: 1000,
+      });
 
-    sqlite
-      .query(
-        "INSERT INTO products (id, sku, name, price_cents, created_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run("pen-01", "SKU-PEN-01", "ปากกา", 12900, Math.floor(now.getTime() / 1000));
+      const created = createOrder(
+        db as unknown as OrderDb,
+        { actorUserId: "user-a", productId: product.id, quantity: 3 },
+        { orderId: "ord-2", orderItemId: "item-2", now: new Date(1700000000000) },
+      );
 
-    createOrder(
-      db,
-      { actorUserId: "user-a", productId: "pen-01", quantity: 2 },
-      { orderId: "ord-1", orderItemId: "item-1", now },
-    );
+      sqlite
+        .query(`UPDATE products SET price_cents = ?1, name = ?2 WHERE id = ?3`)
+        .run(9900, "Rider Cap Pro", product.id);
 
-    sqlite.query("UPDATE products SET price_cents = ? WHERE id = ?").run(14900, "pen-01");
+      const fetched = getOrderForActor(db as unknown as OrderDb, created.id, "user-a");
+      expect(fetched.totalCents).toBe(3000);
 
-    const order = getOrderForActor(db, "ord-1", "user-a");
-    expect(order.totalCents).toBe(25800);
+      const items = await db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, created.id));
+      expect(items[0]?.unitPriceCentsSnapshot).toBe(1000);
+      expect(items[0]?.productNameSnapshot).toBe("Rider Cap");
+    } finally {
+      sqlite.close();
+    }
   });
 
-  test("rolls back order when product is missing", () => {
-    const { sqlite, db } = createTestDb();
+  test("8. rolls back order when product is missing", async () => {
+    const { db, sqlite } = createTestDb();
+    try {
+      expect(() =>
+        createOrder(
+          db as unknown as OrderDb,
+          { actorUserId: "user-a", productId: "missing-product-id", quantity: 1 },
+          { orderId: "ord-3", orderItemId: "item-3", now: new Date(1700000000000) },
+        ),
+      ).toThrow("PRODUCT_NOT_FOUND");
 
-    expect(() =>
-      createOrder(
-        db,
-        { actorUserId: "user-a", productId: "missing-01", quantity: 1 },
-        { orderId: "ord-bad", orderItemId: "item-bad" },
-      ),
-    ).toThrow("PRODUCT_NOT_FOUND");
-
-    const countRow = sqlite.query("SELECT COUNT(*) AS c FROM orders").get() as { c: number };
-    expect(countRow.c).toBe(0);
+      const allOrders = await db.select().from(orders);
+      const allItems = await db.select().from(orderItems);
+      expect(allOrders.length).toBe(0);
+      expect(allItems.length).toBe(0);
+    } finally {
+      sqlite.close();
+    }
   });
 
-  test("enforces ownership on read and allows cancel only from pending", () => {
-    const { sqlite, db } = createTestDb();
-    const now = new Date("2026-12-29T00:00:00Z");
+  test("9. rejects reading another user's order on getOrderForActor", () => {
+    const { db, sqlite } = createTestDb();
+    try {
+      const product = seedProduct(sqlite, {
+        id: "prod-glove",
+        sku: "GLV-01",
+        name: "Gloves",
+        priceCents: 1200,
+      });
 
-    sqlite
-      .query(
-        "INSERT INTO products (id, sku, name, price_cents, created_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run("pen-01", "SKU-PEN-01", "ปากกา", 12900, Math.floor(now.getTime() / 1000));
+      const created = createOrder(
+        db as unknown as OrderDb,
+        { actorUserId: "user-a", productId: product.id, quantity: 1 },
+        { orderId: "ord-4", orderItemId: "item-4", now: new Date(1700000000000) },
+      );
 
-    createOrder(
-      db,
-      { actorUserId: "user-a", productId: "pen-01", quantity: 1 },
-      { orderId: "ord-1", orderItemId: "item-1", now },
-    );
+      expect(() =>
+        getOrderForActor(db as unknown as OrderDb, created.id, "user-b"),
+      ).toThrow("FORBIDDEN_OR_NOT_FOUND");
+    } finally {
+      sqlite.close();
+    }
+  });
 
-    expect(() => getOrderForActor(db, "ord-1", "user-b")).toThrow("FORBIDDEN_OR_NOT_FOUND");
+  test("10. rejects cancelling another user's order or non-pending order", () => {
+    const { db, sqlite } = createTestDb();
+    try {
+      const product = seedProduct(sqlite, {
+        id: "prod-vest",
+        sku: "VST-01",
+        name: "Patch Vest",
+        priceCents: 4000,
+      });
 
-    const cancelled = cancelOrderForActor(db, "ord-1", "user-a", now);
-    expect(cancelled.status).toBe("cancelled");
+      const created = createOrder(
+        db as unknown as OrderDb,
+        { actorUserId: "user-a", productId: product.id, quantity: 1 },
+        { orderId: "ord-5", orderItemId: "item-5", now: new Date(1700000000000) },
+      );
+
+      expect(() =>
+        cancelOrderForActor(db as unknown as OrderDb, created.id, "user-b"),
+      ).toThrow("FORBIDDEN_OR_NOT_FOUND");
+
+      const afterOtherUser = getOrderForActor(db as unknown as OrderDb, created.id, "user-a");
+      expect(afterOtherUser.status).toBe("pending");
+
+      const cancelled = cancelOrderForActor(
+        db as unknown as OrderDb,
+        created.id,
+        "user-a",
+        new Date(1700000005000),
+      );
+      expect(cancelled.status).toBe("cancelled");
+
+      expect(() =>
+        cancelOrderForActor(db as unknown as OrderDb, created.id, "user-a"),
+      ).toThrow("INVALID_STATE_TRANSITION");
+    } finally {
+      sqlite.close();
+    }
   });
 });
