@@ -1,31 +1,26 @@
-﻿# Week 9 Checkpoint Record
-
-- Date: 2026-12-29
+﻿# Week 9 checkpoint
 - Branch: main
-- Runtime/OS: Bun 1.4.2 / Windows (PowerShell)
-- Working directory: IP-Work-Lab-GodJa/microservices
+- OS / runtime version: Windows (PowerShell), Bun 1.4.2
+- Working directory: IP-Work-Lab-GodJa/microservices/
+- คำสั่งที่ใช้: bun services/catalog/src/index.ts, bun services/orders/src/index.ts, curl.exe -i http://localhost:3101/health, curl.exe -i http://localhost:3102/health, bun run check, git diff --check, git status --short
+-  ตรวจวันที่: 29 ธันวาคม 2026
 
-## Commands & Results
-- `bun run check`: PASS (lint, typecheck, bun test)
-- `curl.exe -i http://localhost:3101/health`: HTTP 200, `{"service":"catalog","status":"ok","database":"services/catalog/data/catalog.sqlite"}`
-- `curl.exe -i http://localhost:3102/health`: HTTP 200, `{"service":"orders","status":"ok","database":"services/orders/data/orders.sqlite"}`
-- Migration: `drizzle-kit generate` & `migrate` applied for both `catalog` and `orders`
-- `git diff --check`: PASS (มีเฉพาะ warning LF/CRLF บน Windows)
 
-## Acceptance Cases
 | กรณีที่ตรวจ | ผลที่คาด | ผลจริง | สถานะ |
-| ฐานข้อมูล | คนละไฟล์ (`catalog.sqlite`, `orders.sqlite`) | แยกไฟล์ตาม config ของแต่ละ Service | PASS |
-| Port | Catalog 3101 และ Order 3102 | 3101 และ 3102 ตอบสนองตามที่ตั้งค่า | PASS |
-| Health | แต่ละ Service ตอบ 200 | ทั้งคู่ตอบ HTTP 200 OK | PASS |
-| ขอบเขต | ไม่เปิด DB หรือ import schema/client ข้าม Service | แยกไฟล์ schema/client/config ของแต่ละ Service | PASS |
+| :--- | :--- | :--- | :--- |
+| Catalog health | HTTP 200, ชื่อ Service และฐานข้อมูล | 200, service=catalog, database=services/catalog/data/catalog.sqlite, status=ok | ผ่าน |
+| Order health | HTTP 200, ชื่อ Service และฐานข้อมูล | 200, service=orders, database=services/orders/data/orders.sqlite, status=ok | ผ่าน |
+| migration | สร้างตารางแยกตาม Service | generate และ migrate ผ่านทั้ง catalog และ orders (มี warning postinstall ของ better-sqlite3 บน Windows) | ผ่าน |
+| bun run check | lint, typecheck, test ผ่าน | lint, typecheck และ bun test (auth, catalog, health, orders) ผ่านทั้งหมด | ผ่าน |
+| ขอบเขต DB / imports | ไม่เข้าถึงข้าม Service โดยตรง | แยก schema/client/config และไฟล์ SQLite ตาม Service; ยังไม่ได้รัน grep ตรวจทุกไฟล์อัตโนมัติ | ตรวจยังไม่ครบ |
+| Git status / diff | เฉพาะไฟล์ใน scope; ไม่ stage SQLite | ไม่พบไฟล์ SQLite; มี warning LF/CRLF ใน diff --check; ยังไม่ได้ตรวจ diff รายบรรทัด | ตรวจยังไม่ครบ |
 
-## ยังไม่ได้ตรวจ / ข้อจำกัด
-- การสร้างคำสั่งซื้อจริงผ่าน API และการสื่อสาร HTTP ข้าม Service (แผน Week 10)
-- ยังไม่ได้ตรวจ import/grep ทุกไฟล์ใน repo แบบอัตโนมัติ (ตรวจจากโครงสร้างและไฟล์ที่สร้างใหม่)
+- ยังไม่ได้ตรวจ: การตรวจ import/grep ทุกไฟล์ใน repo แบบอัตโนมัติ และการรีวิว git diff รายบรรทัด; test ชุดเดิมไม่ได้ยิง HTTP ข้าม Service ใหม่โดยตรง
+- ยังไม่ได้สร้าง endpoint สำหรับสั่งซื้อสินค้า
+- ยังไม่ได้ตรวจการสื่อสารผ่าน HTTP ระหว่าง Order และ Catalog (เป็นแผนสำหรับ Week 10)
 
-## Notes & Feedback (รายบุคคล)
-- ผู้เรียน: (กรอกชื่อ/เลขที่)
-- คำตอบสั้น ๆ:
-  - Snapshot: เก็บชื่อ/ราคา ณ เวลาสั่งซื้อเพื่อไม่ให้เปลี่ยนตามราคาปัจจุบันของ Catalog
-  - Schema ข้าม Service: เพิ่ม coupling และเสี่ยงละเมิด data ownership
-  - Health 200: บอกว่า process และ DB ของตนพร้อม แต่ยังไม่ยืนยันการสั่งซื้อหรือการเรียกข้าม Service
+## คำตอบรายบุคคล
+- ชื่อผู้เรียน: หลิว / 14
+- คำถาม: health 200 พิสูจน์อะไร? 
+ยืนยัน readiness เบื้องต้นของ process และ DB ของ Service นั้น ๆ เท่านั้น ไม่ได้แปลว่า data consistency, auth หรือการสื่อสารระหว่าง Catalog กับ Orders พร้อมใช้งาน
+- Feedback:
